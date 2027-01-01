@@ -12,6 +12,14 @@ OpenSpec can capture the requirements and put those reviews on a checklist. It d
 
 With an explicit workflow, **you decide what runs, in what order and what happens on failure**. In the [example below](#try-a-two-stage-review), the script starts both reviewers in parallel and stops if either returns `null`. The model can still miss a bug, but it doesn't get to waive the second review. To make the process mandatory, have your entry point launch the saved workflow directly rather than relying on a chat prompt to select it.
 
+## Inside a DSH session
+
+The run appears in the conversation, right under the request. Expand the completed turn and **Analysis completed** to see the workflow card. Open a stage to see its agents, expand **Log** for progress messages, or choose **Inspect** for the sidebar view.
+
+![DSH chat showing a shopping cart review request, both review agents, the summary stage and the empty-cart finding](docs/session.png)
+
+[Read the session log excerpt](docs/session.jsonl). This isolated DSH Web demo replays events from the example workflow with scripted agent replies. The excerpt covers one turn, from the request through the result, without the session header or profile settings.
+
 ## Why a separate plugin?
 
 DeepSeek Harness [removed the built-in `workflow` and `ralph` tools, their execution engine and the workflow run card](https://github.com/deepseek-ai/deepseek-harness/blob/cfe24186a1f67b8445b3306e5a5fdb8e04011f5e/docs/upgrade-guide/v0.3.0-rc.3/workflow-ralph-removal/guide.md). Subagents still work well for one-off tasks. We wanted to keep running our existing scripts without asking an agent to reconstruct the same sequence of steps every time.
@@ -55,7 +63,7 @@ return agent(`Summarize these notes: ${JSON.stringify(notes)}`,
 
 </details>
 
-*Both screenshots show the plugin's Web components in an isolated demo repository with scripted agent replies. The timings are not model benchmarks.*
+*The catalog and inspector screenshots show the same example with scripted agent replies. The timings are not model benchmarks.*
 
 ## Reuse a workflow
 
