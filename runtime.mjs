@@ -5,19 +5,20 @@ import { availableParallelism } from 'node:os'
 import { Script } from 'node:vm'
 import { validateMeta, WorkflowError } from './engine/meta.mjs'
 import { execute } from './engine/host.mjs'
-import { quickOutput, renderQuick } from './index.mjs'
+import { quickOutput, renderQuick, retentionWarning } from './index.mjs'
 const { defineTool, ToolContextUnavailableError } = createRequire(import.meta.url)('@deepseek-ai/dsh-tools')
+const { appendPluginRecord } = createRequire(import.meta.url)('@deepseek-ai/dsh-session-store')
 const maxResultChars = 50_000
 
 const DESCRIPTION = `Run a JavaScript workflow script that orchestrates subagents at scale. Use this for work that fans out across many independent pieces — an audit over many files, a migration, multi-angle research, adversarial verification of findings — where you write the orchestration as a script instead of delegating turn by turn.
 
-Foreground meta:{name,durable:true} uses only const x = await step('label',()=>agent('task',{input:args})); return x. Input is optional or an earlier binding. Requires trusted quick policy. Even rejected calls may be retained by the parent: use only transcript-safe scripts, metadata, keys and args. Ordinary JS requires description.
+Foreground meta:{name,durable:true} uses only const x = await step('label',()=>agent('task',{input:args})); return x. Input is optional or an earlier binding. Requires trusted quick policy. ${retentionWarning} Ordinary JS requires description.
 
 Script-body hooks:
 - \`agent(prompt, opts?): Promise<any>\` — run one subagent to completion. Without \`opts.schema\` it resolves to the child's final text; with \`opts.schema\` (an object-rooted JSON Schema using ONLY type/properties/required/additionalProperties/items/enum/const/oneOf) it resolves to the validated object. Resolves \`null\` when the child fails (filter with \`.filter(Boolean)\`). Other opts: \`label\` (display), \`phase\` (progress group), and independent \`provider\`/\`model\` LLM target overrides.
 - \`pipeline(items, ...stages): Promise<any[]>\` — run each item through the stages independently with NO barrier between stages (prefer this for multi-stage work). Each stage receives \`(prev, item, index)\`. A stage throw drops that ITEM to \`null\` and skips its remaining stages.
 - \`parallel(thunks): Promise<any[]>\` — run zero-argument functions concurrently and await ALL of them (a barrier; use only when a stage genuinely needs every prior result together). A throwing thunk resolves to \`null\`.
-- \`phase(title)\` — start a progress phase; \`log(message)\` — narrate progress; \`args\` — the tool call's \`args\` input, verbatim.
+- \`phase(title, round?)\` — set the shared phase and optional positive safe integer round (omission clears it). Use \`titles.forEach(title => phase(title))\`; direct \`forEach(phase)\` passes invalid index zero. \`log(message)\` — narrate progress; \`args\` — the tool call's \`args\` input, verbatim.
 
 Misused hooks (bad arguments, unknown options, unsupported schemas, tripped caps) end the whole script instead of producing \`null\`. The script has no filesystem, network, timer, or Node.js APIs; the agents do the work.`
 
@@ -178,7 +179,13 @@ export function startWorkflow(ctx, request) {
   else signal?.addEventListener('abort', abort, { once: true })
   const report = (event, data) => {
     try {
-      if (callId) parent.session.append(`tool-workflow/${event}`, { runId: id, at: Date.now(), ...data })
+      if (callId) {
+        const record = { runId: id, at: Date.now(), ...data }
+        // DSH refuses to reopen a log holding unknown event types unless they are ignorable
+        // plugin records; it knows only the run-* and agent-* workflow events.
+        if (event === 'phase' || event === 'log') appendPluginRecord(parent.session, `plugin:tool-workflow/${event}`, record)
+        else parent.session.append(`tool-workflow/${event}`, record)
+      }
     } catch (error) { ctx.logger?.warn(`workflow: ${event} record failed: ${error}`) }
     if (!job) return
     try {

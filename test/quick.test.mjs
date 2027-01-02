@@ -89,6 +89,8 @@ async function fixture(t) {
 
 test('native Cordis launch: only accepted text crosses stages and earlier return waits for review', async t => {
   const f = await fixture(t)
+  for (const name of ['workflow', 'run_workflow']) assert.match(f.tool(name).description,
+    /Even rejected calls may be retained by the parent: use only transcript-safe scripts, metadata including keys, and arguments/)
   const reply = await f.call()
   assert.equal(reply.result, 'Реализуй')
   assert.deepEqual(f.calls.map(x => x.role), ['produce','validate','produce','validate','produce','validate'])
@@ -164,6 +166,10 @@ test('invalid and unclassified calls never reach storage, jobs or children', asy
   assert.doesNotMatch(JSON.stringify(await f.call({}, 'list', 'list_workflows')), /unclassified-marker|usage-marker/)
   const section = (await f.ctx.systemPrompt.assemble()).sections.find(s => s.name === 'tool:run_workflow')
   assert.doesNotMatch(section.text, /unclassified-marker|usage-marker/)
+  writeFileSync(join(f.dir, meta.name, 'workflow.json'), '{"durable":true,"description":unclassified-marker}')
+  assert.doesNotMatch(JSON.stringify(await f.call({}, 'broken-list', 'list_workflows')), /unclassifi/)
+  assert.doesNotMatch((await f.ctx.systemPrompt.assemble()).sections.find(s => s.name === 'tool:run_workflow').text, /unclassifi/)
+  await assert.rejects(savedCall(f, 'malformed'), e => e.message.includes('invalid workflow metadata') && !e.message.includes('unclassifi'))
   assert.equal(f.records.size, 0)
   f.quick.classify = () => true
   for (const limit of [undefined, 0, 2, 1.5, 2 ** 53]) {
@@ -209,15 +215,25 @@ test('saved host redelivery is passive and pinned before dispatch, even if the d
   const another = await savedCall(f, 'another', { args: {} })
   assert.notEqual(another.runId, original.runId)
   assert.deepEqual(await savedCall(f, 'another'), another)
+  assert.deepEqual(await savedCall(f, 'same-key'), another)
+  assert.deepEqual(await savedCall(f, 'same-key'), another)
   assert.equal(f.calls.length, 4)
   f.ctx.on('tools/pre-execute', async (exec, next) => exec.name === 'workflow' ? { kind: 'deny', reason: 'workflow blocked' } : next())
   await assert.rejects(savedCall(f, 'lost'), /workflow blocked/)
   await f.boot()
+  let nested = 0
+  f.ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec.name === 'workflow') nested++
+    return next()
+  })
   const old = f.records.get('lost')
-  for (const broken of [undefined, {}, { ...old, call: { ...old.call, scope: {} } }, { ...old, input: { ...old.input, script } }]) {
+  for (const broken of [undefined, {}, { ...old, call: { ...old.call, scope: {} } },
+    { ...old, input: { ...old.input, script } }, { ...old, input: { ...old.input, script: one + ' ' } },
+    { ...old, input: f.records.get('another').input }]) {
     f.quick.saved.lookup = () => broken
     await assert.rejects(savedCall(f, 'lost'))
   }
+  assert.equal(nested, 0)
   assert.equal(f.calls.length, 4)
 })
 

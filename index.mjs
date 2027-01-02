@@ -57,7 +57,9 @@ export function readWorkflow(dir, n) {
   const folder = storage(dir, n)
   if (!existsSync(join(folder, 'workflow.json'))) return undefined
   const real = realpathSync(folder)
-  const meta = JSON.parse(readFileSync(join(real, 'workflow.json'), 'utf8'))
+  const raw = readFileSync(join(real, 'workflow.json'), 'utf8')
+  let meta
+  try { meta = JSON.parse(raw) } catch { throw new Error('invalid workflow metadata') }
   const script = readFileSync(join(real, 'script.js'), 'utf8')
   return { meta: { ...meta, name: n }, script, path: real }
 }
@@ -112,6 +114,7 @@ export function saveWorkflow(dir, n, meta, script, overwrite = false) {
   return folder
 }
 
+export const retentionWarning = 'Even rejected calls may be retained by the parent: use only transcript-safe scripts, metadata including keys, and arguments.'
 export const quickOutput = {
   type: 'object', additionalProperties: false, properties: {
     kind: { type: 'string', required: true, const: 'quick' },
@@ -170,7 +173,8 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'run_workflow',
-    description: `Run a saved workflow by name: loads script and meta from <repo>/.dsh/workflows/<name>/ or the global root and executes them through the ${config.workflowTool} tool. Edits to the saved files apply on the next run.`,
+    description: `Run a saved workflow by name: loads script and meta from <repo>/.dsh/workflows/<name>/ or the global root and executes them through the ${config.workflowTool} tool. Edits to the saved files apply on the next run.`
+      + (config.forwardQuick ? ` ${retentionWarning}` : ''),
     parameters: {
       name: { type: 'string', required: true, description: 'Saved workflow name ([a-z0-9-]).' },
       scope: { type: 'string', enum: ['global', 'repo'], description: 'Fail if a different scope now shadows this selection.' },

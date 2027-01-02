@@ -1,6 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { durable } from './durable.mjs'
-import { id, key, same, requireThat as check } from './checkpoint.mjs'
+import { digest, id, key, same, requireThat as check } from './checkpoint.mjs'
 import { quickRequest } from './quick.mjs'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { dispatch, renderQuick } from '../index.mjs'
@@ -78,7 +78,7 @@ export function installDurable(ctx, host) {
   async function launch(input, exec) {
     const current = identity(exec), delivery = forwarding.getStore()
     if (delivery) check(delivery.host === host && same(current, delivery.identity) && same(input, delivery.input))
-    const value = await invoke({ op: 'quick', ...current, launch: input, passive: delivery?.passive ?? false }, exec.agent, exec.signal)
+    const value = await invoke({ op: 'quick', ...current, launch: input, passive: delivery?.passive ?? false }, exec.agent, exec.signal, delivery)
     if (value.error) throw new Error(value.error)
     return value
   }
@@ -92,16 +92,23 @@ export function installDurable(ctx, host) {
       const fresh = host.savedFresh(structuredClone(call))
       check(fresh === true || (fresh === false && saved))
       if (!saved) return
-      const original = saved.lookup(structuredClone(call))
+      const original = structuredClone(saved.lookup(structuredClone(call)))
       if (fresh) check(original === null)
       else check(same(original.call, call) && original.input.meta.durable === true &&
         original.input.meta.name === args.name && same(original.input.args ?? {}, args.args ?? {}))
-      return { original: original?.input, run(input) {
+      return { original: original?.input, async run(input) {
         try {
           check(same(origin, identity(exec)))
-          quickRequest(JSON.parse(key({ op: 'quick', ...origin, launch: input, passive: !fresh })), host)
-          if (fresh) check(saved.retain(structuredClone({ call, input })) === true)
-          return forwarding.run({ host, identity: origin, input, passive: !fresh }, dispatch,
+          const q = JSON.parse(key({ op: 'quick', ...origin, launch: input, passive: !fresh }))
+          const proof = digest({ call, input })
+          if (fresh) {
+            quickRequest(q, host)
+            check(saved.retain(structuredClone({ call, input })) === true)
+          } else {
+            check((await invoke(q, exec.agent, exec.signal, { proof, verifyOnly: true })).verified)
+            check(same(origin, identity(exec)))
+          }
+          return forwarding.run({ host, identity: origin, input, passive: !fresh, proof }, dispatch,
             ctx, exec.agent, exec.signal, 'workflow', input, origin.callId, exec.toolStep)
         } catch { throw new Error('durable forwarding denied') }
       } }

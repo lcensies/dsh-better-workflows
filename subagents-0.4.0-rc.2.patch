@@ -1,0 +1,250 @@
+--- a/client/ui-session-panel/src/client/index.ts
++++ b/client/ui-session-panel/src/client/index.ts
+@@ -138,6 +138,7 @@
+     children: {
+       'conversation.session.panel.section': { kind: 'list', scope: 'session' },
+       'conversation.session.panel.section.actions': { kind: 'keyed', scope: 'session' },
++      'conversation.session.panel.activity.rows': { kind: 'keyed', scope: 'session' },
+       'conversation.session.panel.activity.item.status': { kind: 'keyed', scope: 'session', inline: true },
+       'conversation.session.panel.activity.item.details': { kind: 'keyed', scope: 'session' },
+       'conversation.session.panel.activity.item.content': { kind: 'keyed', scope: 'session' },
+--- a/client/ui-session-panel/src/client/slots.ts
++++ b/client/ui-session-panel/src/client/slots.ts
+@@ -18,6 +18,17 @@
+ 
+ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+   interface SlotMap {
++    /** Group a full activity list while reusing its native rows and fold budget. */
++    'conversation.session.panel.activity.rows': {
++      kind: 'keyed'
++      scope: 'session'
++      owner: {
++        listClass: string | undefined
++        items: readonly SessionPanelActivityItem[]
++        shown: readonly SessionPanelActivityItem[]
++        renderRow: (item: SessionPanelActivityItem) => import('react').ReactNode
++      }
++    }
+     /**
+      * Decorative 16px Session island glyph for one `SessionPanelActivity`,
+      * keyed by its `id`.
+@@ -133,6 +144,7 @@
+ 
+ /** Owner props passed to `conversation.session.panel.activity.item.actions` entries. */
+ export interface SessionPanelActivityItemActionsOwnerProps {
++  readonly displayText?: string
+   /** Activity item id within its activity. */
+   readonly itemId: string
+   /** Current lifecycle status of the activity item. */
+@@ -376,6 +388,7 @@
+   & PropsRenderSlots<
+     | 'conversation.session.panel.section'
+     | 'conversation.session.panel.section.actions'
++    | 'conversation.session.panel.activity.rows'
+     | 'conversation.session.panel.activity.item.status'
+     | 'conversation.session.panel.activity.item.details'
+     | 'conversation.session.panel.activity.item.content'
+--- a/client/ui-session-panel/src/client/ActivitySection.tsx
++++ b/client/ui-session-panel/src/client/ActivitySection.tsx
+@@ -401,7 +401,7 @@
+     >
+       {renderSlot(
+         'conversation.session.panel.activity.item.actions',
+-        { itemId: item.id, status: item.status, dismissOverlay },
++        { itemId: item.id, status: item.status, dismissOverlay, displayText: item.text },
+         { entryKey: activityId, fallback: gotoArrow },
+       )}
+     </span>
+@@ -665,11 +665,10 @@
+   return (
+     <div data-session-panel-activities={activityId}>
+       <HoverCardGroup>
+-        {shown.length > 0 && (
+-          <ul className={css.list}>
+-            {shown.map(renderRow)}
+-          </ul>
+-        )}
++        {renderSlot('conversation.session.panel.activity.rows', { items: ordered, shown, renderRow, listClass: css.list }, {
++          entryKey: activityId,
++          fallback: shown.length > 0 && <ul className={css.list}>{shown.map(renderRow)}</ul>,
++        })}
+       </HoverCardGroup>
+       {foldable && (
+         <div className={css.foldRow}>
+--- a/client/ui-session-panel/src/client/activities.ts
++++ b/client/ui-session-panel/src/client/activities.ts
+@@ -63,6 +63,8 @@
+ 
+ /** One item of a Session's activity, such as one background job or one subagent. */
+ export interface SessionPanelActivityItem {
++  /** Recompose localized lineage with display-only aliases, without parsing hover text. */
++  readonly withLabels?: (labels: ReadonlyMap<string, string>) => SessionPanelActivityItem
+   /** Identity within its activity, the same for as long as the activity lists the item. */
+   readonly id: string
+   /** Where the item is in its life. */
+--- a/client/ui-subagent/src/client/SubagentCatalog.tsx
++++ b/client/ui-subagent/src/client/SubagentCatalog.tsx
+@@ -492,7 +492,7 @@
+   const items: SessionPanelActivityItem[] = []
+   const visited = new Set<SessionId>([sessionId])
+ 
+-  const visit = (parentSessionId: SessionId, ancestors: readonly string[]): void => {
++  const visit = (parentSessionId: SessionId, ancestors: readonly { id: string; label: string }[]): void => {
+     const entries = projections[parentSessionId]?.values.subagentCatalog ?? []
+     for (const entry of entries) {
+       if (visited.has(entry.id)) continue
+@@ -524,8 +524,16 @@
+       const hasUsage = totalTokens !== undefined || stoppedDurationMs !== undefined
+       const description: string[] = []
+       if (secondaryLabel !== undefined) description.push(t('hover.name', { name: secondaryLabel }))
+-      if (ancestors.length > 0) description.push(t('hover.from', { path: ancestors.join(' / ') }))
+-      items.push({
++      const describe = (labels?: ReadonlyMap<string, string>): string[] | undefined => {
++        if (!ancestors.length) return description.length ? description : undefined
++        const path = ancestors.map(a => labels?.get(a.id) ?? a.label).join(' / ')
++        return [...description, t('hover.from', { path })]
++      }
++      const item: SessionPanelActivityItem = {
++        withLabels: (labels) => {
++          const text = labels.get(entry.id) ?? primaryLabel
++          return { ...item, text, details: { ...item.details, title: text, description: describe(labels) } }
++        },
+         id: entry.id,
+         status,
+         text: primaryLabel,
+@@ -536,15 +544,16 @@
+         details: {
+           title: primaryLabel,
+           statusText: [activityLabel, modeLabel].filter(value => value !== undefined).join(' · '),
+-          description: description.length > 0 ? description : undefined,
++          description: describe(),
+           usage: hasUsage ? { tokens: totalTokens, durationMs: stoppedDurationMs } : undefined,
+         },
+-      })
++      }
++      items.push(item)
+       const requiresMigration = summary?.formatStatus === 'migration-required'
+         || projections[entry.id]?.state === 'migration-required'
+       if (!external && !requiresMigration) {
+         const ancestorLabel = entry.mode === 'continuable' && entry.name !== undefined ? entry.name : primaryLabel
+-        visit(entry.id, [...ancestors, ancestorLabel])
++        visit(entry.id, [...ancestors, { id: entry.id, label: ancestorLabel }])
+       }
+     }
+   }
+--- a/client/ui-subagent/src/client/SubagentRowActions.tsx
++++ b/client/ui-subagent/src/client/SubagentRowActions.tsx
+@@ -62,14 +62,14 @@
+  * @param props - the row's item id, the Session list, the open callback, and copy.
+  * @returns the control, or null for a row without a local Session.
+  */
+-export function SubagentRowActions({ itemId, dismissOverlay, useSessions, openChildAside, t }: SubagentRowActionsProps) {
++export function SubagentRowActions({ displayText, itemId, dismissOverlay, useSessions, openChildAside, t }: SubagentRowActionsProps) {
+   const target = useSessions(state => rowTarget(state, itemId, t), sameTarget)
+   if (target === undefined) return null
+   return (
+     <Tooltip label={t('open.sidebar')} delayMs={500} side="bottom" align="end" portal>
+       <button
+         type="button"
+-        aria-label={t('open.sidebar.aria', { label: target.label })}
++        aria-label={t('open.sidebar.aria', { label: displayText ?? target.label })}
+         data-subagent-open-aside=""
+         onClick={() => {
+           openChildAside(target.address)
+--- a/client/ui-subagent/src/client/index.ts
++++ b/client/ui-subagent/src/client/index.ts
+@@ -66,6 +66,16 @@
+ export function apply(ctx: ClientContext): void {
+   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-subagent: dictionaries')
+   const t = ctx.locale.bind(NS)
++  const canOpen = (address: SubagentAddress): boolean => {
++    const { parentSessionId, childSessionId, mode } = address
++    const access = ctx.get('remoteAccess')
++    const current = ctx.sessions.subagentAddress(childSessionId)
++    const catalog = ctx.sessions.list.getSnapshot().projectionsBySession[parentSessionId]
++    return mode !== 'unknown' && current?.parentSessionId === parentSessionId && current.mode === mode
++      && catalog?.state !== 'error' && catalog?.values.subagentCatalog?.some(e => e.id === childSessionId && e.mode === mode) === true
++      && access?.source('session', childSessionId, 'session/events').getSnapshot() === true
++      && access.source('session', childSessionId, 'session/follow').getSnapshot()
++  }
+   // The Session panel provides the service; the entries below do not wait for it.
+   ctx.inject(['sessionPanelActivities'], (scope) => {
+     scope.effect(() => scope.sessionPanelActivities.register({
+@@ -83,7 +93,7 @@
+           const key = `${address.parentSessionId}:${address.childSessionId}:${address.mode}`
+           let handler = openHandlers.get(key)
+           if (handler === undefined) {
+-            handler = () => { ctx.uiWorkspace.openSession(address) }
++            handler = () => { if (canOpen(address)) ctx.uiWorkspace.openSession(address) }
+             openHandlers.set(key, handler)
+           }
+           return handler
+@@ -153,7 +163,7 @@
+       key: 'subagents',
+     }, SubagentActivityIcon),
+   )
+-  const rowActions: SubagentRowActionsInjected = { openChildAside }
++  const rowActions: SubagentRowActionsInjected = { openChildAside: address => { if (canOpen(address)) openChildAside(address) } }
+   ctx.slots.inject(
+     'conversation.session.panel.activity.item.actions',
+     () => ctx.slots.register({
+--- a/client/ui-session-panel/tests/components.client.spec.tsx
++++ b/client/ui-session-panel/tests/components.client.spec.tsx
+@@ -299,4 +299,5 @@
+         return opts?.fallback ?? null
+       }
++      if (key === 'conversation.session.panel.activity.rows') return opts?.fallback ?? null
+       if (key === 'conversation.session.panel.activity.item.status') {
+         return opts?.fallback ?? null
+@@ -1702,4 +1703,5 @@
+ describe('ActivitySection', () => {
+   const renderSlot = ((key: string, owner: object, opts?: { entryKey?: string; fallback?: ReactNode }): ReactNode => {
++    if (key === 'conversation.session.panel.activity.rows') return opts?.fallback ?? null
+     if (key === 'conversation.session.panel.activity.item.status') {
+       if (opts?.entryKey === 'custom-status') {
+--- a/client/ui-subagent/tests/browser-plugin.client.spec.ts
++++ b/client/ui-subagent/tests/browser-plugin.client.spec.ts
+@@ -46,5 +46,5 @@
+     parentSessionId: sid('parent'),
+     childSessionId: sid('c1'),
+-    mode: 'continuable',
++    mode: 'one-shot',
+   }
+   return {
+@@ -103,4 +103,6 @@
+   } as never)
+   ctx.provide('remote', { $on: () => () => {} } as never)
++  const access = createSnapshotStore(true)
++  ctx.provide('remoteAccess', { source: () => access } as never)
+   const statuses = createSnapshotStore(new Map())
+   ctx.provide('uiSession', { sessionStatus: statuses } as never)
+@@ -111,5 +113,5 @@
+   const plugin = ctx.plugin({ inject: [...inject], apply })
+   await plugin.await()
+-  return { face, ctx, statuses, plugin }
++  return { face, ctx, statuses, plugin, access }
+ }
+ 
+@@ -142,10 +144,20 @@
+ 
+   it('adds the open-in-Sidebar control to subagent rows, and withdraws it with the fiber (HMR safety)', async () => {
+-    const { ctx, face, plugin } = await fullBench(FAMILY)
++    const { ctx, face, plugin, access } = await fullBench(FAMILY)
+     onTestFinished(() => ctx.fiber.dispose())
+     const entries = () => ctx.slots.entries('conversation.session.panel.activity.item.actions')
+     expect(entries().map(entry => [entry.options.key, entry.component])).toEqual([['subagents', SubagentRowActions]])
+     const injected = (entries()[0]!.inject as () => SubagentRowActionsInjected)()
+-    injected.openChildAside({ parentSessionId: sid('parent'), childSessionId: sid('c1'), mode: 'one-shot' })
++    const address = { parentSessionId: sid('parent'), childSessionId: sid('c1'), mode: 'one-shot' } as const
++    injected.openChildAside(address)
++    face.projections[address.parentSessionId] = { state: 'ready', error: null, values: {
++      subagentCatalog: [{ id: address.childSessionId, mode: address.mode, createdAt: 1 }],
++    } }
++    injected.openChildAside({ ...address, mode: 'continuable' })
++    access.set(false)
++    injected.openChildAside(address)
++    expect(face.actionCalls).toEqual([])
++    access.set(true)
++    injected.openChildAside(address)
+     expect(face.actionCalls).toEqual([{
+       method: 'openResource',

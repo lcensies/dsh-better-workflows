@@ -29,6 +29,12 @@ function check(condition, message = 'invalid workflow worker message') {
   if (!condition) throw new WorkflowError(message, 'INVALID_ARGUMENT')
 }
 
+function roundFields(round) {
+  if (round === undefined) return {}
+  check(Number.isSafeInteger(round) && round > 0, 'round must be a positive safe integer')
+  return { round }
+}
+
 function checkDepth(value, remaining) {
   if (value === null || typeof value !== 'object') return
   check(remaining > 0, 'workflow message nesting limit exceeded')
@@ -98,9 +104,12 @@ export async function execute(ctx, request, controller, report) {
     if (!terminal && !active.size) watchdog = setTimeout(() => fail(new Error('workflow script timed out')), 10_000)
   }
   async function child(message, cwd) {
-    const { type, seq, prompt, schema, label, phase, provider, model, fork } = message
+    const { type, seq, prompt, schema, phase, provider, model, fork } = message
+    const fields = roundFields(message.round)
     check(seq === started + 1 && seq <= limits.maxTotalAgents && active.size < limits.maxConcurrentAgents)
-    check(typeof prompt === 'string' && prompt.length > 0 && typeof label === 'string')
+    check(typeof prompt === 'string' && prompt.length > 0 && typeof message.label === 'string')
+    const explicit = message.label.trim()
+    const label = explicit || `${request.meta.name} child ${seq}`
     for (const field of [phase, provider, model, fork]) check(field === undefined || typeof field === 'string')
     const discovering = type === 'discover'
     check(!discovering || (limits.discover && schema === undefined && provider === undefined && model === undefined && fork === undefined))
@@ -125,7 +134,7 @@ export async function execute(ctx, request, controller, report) {
     const route = discovering ? routeOf(parent) : undefined
     const start = () => ctx.subagents.startActivation({
       parent, signal, cwd, provider: seed ? 'fork' : subagentProvider, delivery: 'caller',
-      label: label.trim() || `${request.meta.name} child ${seq}`,
+      label,
       prompt: [{ type: 'text', text: task }],
       ...(Object.keys(agentOptions).length ? { agentOptions } : {}),
       ...(seed ? { workflowSeed: seed.data } : {}),
@@ -143,7 +152,7 @@ export async function execute(ctx, request, controller, report) {
       for (const key of Object.keys(agentOptions)) delete agentOptions[key]
       try { run = await start() } catch (retry) { throw new WorkflowError(`agent() could not start a child: ${retry}`, 'AGENT_START') }
     }
-    const info = { seq, label, childId: run.childId, ...(phase === undefined ? {} : { phase }), ...(discovering ? { discovery: true } : {}), ...(seed ? { forked: true } : {}) }
+    const info = { seq, label, labelSource: explicit ? 'explicit' : 'fallback', childId: run.childId, ...fields, ...(phase === undefined ? {} : { phase }), ...(discovering ? { discovery: true } : {}), ...(seed ? { forked: true } : {}) }
     report('agent-start', info)
     let value = null
     try {
@@ -185,10 +194,11 @@ export async function execute(ctx, request, controller, report) {
       case 'phase': case 'log': {
         const field = message.type === 'phase' ? 'title' : 'message'
         const text = message[field]
+        const fields = field === 'title' ? roundFields(message.round) : {}
         check(typeof text === 'string' && (field !== 'title' || text.length > 0))
         progressBytes += Buffer.byteLength(text)
         check(++progressCount <= 4096 && progressBytes <= maxBytes, 'workflow progress limit exceeded')
-        report(message.type, { [field]: text })
+        report(message.type, { [field]: text, ...fields })
         break
       }
       case 'agent': case 'discover': {

@@ -121,11 +121,6 @@ const DEFERRED_AGENT_OPTIONS = new Set([
   'isolation',
   'agentType'
 ]);
-function defaultLabel(prompt) {
-  const newline = prompt.indexOf('\n');
-  const line = newline === -1 ? prompt : prompt.slice(0, newline);
-  return line.length <= 48 ? line : `${line.slice(0, 47)}…`;
-}
 class WorkflowExecution {
   started = 0;
   activeSlots = 0;
@@ -192,14 +187,15 @@ class WorkflowExecution {
     }
     this.started += 1;
     const seq = this.started;
-    const label = opts.label ?? defaultLabel(rawPrompt);
+    const round = this.currentRound;
     const phase = opts.phase ?? this.currentPhase;
     await this.acquireSlot();
     try {
       const response = await request({
         type,
         prompt: rawPrompt,
-        label,
+        label: opts.label ?? '',
+        round,
         phase,
         seq,
         provider: opts.provider,
@@ -300,14 +296,18 @@ class WorkflowExecution {
       throw new WorkflowError(`${hook} received ${length} items — over the per-call cap (${this.limits.maxItemsPerCall}); split the work or raise maxItemsPerCall in the engine config`, 'ITEM_CAP');
     }
   }
-  phase(title) {
+  phase(title, round) {
     if (typeof title !== 'string' || title.length === 0) {
       throw new WorkflowError('phase() requires a non-empty title string', 'INVALID_ARGUMENT');
     }
+    if (round !== undefined && (!Number.isSafeInteger(round) || round < 1)) {
+      throw new WorkflowError('round must be a positive safe integer', 'INVALID_ARGUMENT');
+    }
+    this.currentRound = round;
     this.currentPhase = title;
     emit({
       type: 'phase',
-      title
+      title, round
     });
   }
   log(message) {
@@ -339,7 +339,7 @@ Object.assign(globalThis, {
   ...(input.limits.discover ? { discover: (prompt, opts) => execution.contain(execution.discover(prompt, opts)) } : {}),
   parallel: thunks => execution.contain(execution.parallel(thunks)),
   pipeline: (items, ...stages) => execution.contain(execution.pipeline(items, stages)),
-  phase: title => execution.phase(title),
+  phase: (title, round) => execution.phase(title, round),
   log: message => execution.log(message),
 })
 return {

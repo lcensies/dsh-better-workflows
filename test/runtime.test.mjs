@@ -4,6 +4,9 @@ import { mkdtempSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir, availableParallelism } from 'node:os'
 import { installRuntime, startWorkflow } from '../runtime.mjs'
+import { Session } from '@deepseek-ai/dsh-session-store'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
 import { apply, saveWorkflow, readWorkflow } from '../index.mjs'
 
 const meta = { name: 'synthetic', description: 'fixture' }
@@ -15,7 +18,11 @@ function fixture(answer = () => completed('ok')) {
   mkdirSync(join(cwd, '.git'))
   const tools = new Map(), events = [], calls = [], disposed = [], jobs = []
   const controller = new AbortController()
-  const agent = { id: 'owner', session: { append: (type, data) => events.push({ type, ...data }) } }
+  const data = new ArraySessionData({header:{id:'owner'},events:[],inheritedEventCount:0})
+  const session = new Session(data, 'create')
+  const append = data.append.bind(data)
+  data.append = rows => { append(rows); for (const row of rows) events.push({ type:row.type, ...row.data }) }
+  const agent = { id: 'owner', session }
   const exec = { agent, signal: controller.signal, callId: 'invocation', rootCallId: 'root' }
   const ctx = {
     tools: { register: t => tools.set(t.name, t), executable: name => tools.get(name) },
@@ -79,20 +86,23 @@ test('caller inherits parent and cwd; structured responses are checked, failures
   assert.equal(events[0].callId, 'root')
   assert.equal(events[1].title, 'first')
   assert.equal(events[2].message, 'working')
+  const { session } = exec.agent
+  const stored = validateStoredEvents(session.header, JSON.parse(JSON.stringify(session.snapshotEvents())))
+  assert.deepEqual(stored.filter(e => e.ignorable).map(e => e.type), ['plugin:tool-workflow/phase', 'plugin:tool-workflow/log'])
   assert.equal(events.find(e => e.outcome === 'failed').childId, 'child-2')
   assert.equal(events.at(-1).stopReason, 'completed')
   assert.ok(events.every(e => e.runId === result.runId && Number.isFinite(e.at)))
 })
 
 test('pipeline advances independently in input order, skips thrown items, parallel isolates ordinary throws', async () => {
-  const { run, calls } = fixture(({ label }) => completed(label))
+  const { run, calls } = fixture(({ prompt }) => completed(prompt[0].text))
   const { result } = await run(`let unblock; const gate = new Promise(r => unblock=r)
     const values = await pipeline(['a','b','c'], async item => {
       if(item==='b') throw Error('drop'); if(item==='a') await gate; return item+'!'
     }, async (prev,item,index) => {if(item==='c') unblock(); return agent(prev+item+index)})
     return [values, await parallel([()=>{throw 1},()=>9])]`)
   assert.deepEqual(result, [['a!a0', null, 'c!c2'], [null, 9]])
-  assert.deepEqual(calls.map(c => c.label), ['c!c2', 'a!a0'])
+  assert.deepEqual(calls.map(c => c.prompt[0].text), ['c!c2', 'a!a0'])
 })
 
 test('worker cannot access files, network, timers or Node APIs; hook and result errors stay fatal', async () => {
@@ -168,4 +178,60 @@ test('background completion delivers the rendered result; a kill drains active c
   assert.equal(disposed.length, slots)
   assert.equal(events.filter(e => e.outcome === 'cancelled').length, slots)
   assert.equal(events.at(-1).stopReason, 'cancelled')
+})
+
+test('phase state snapshots before FIFO admission; labels never default to prompt text', async () => {
+  const { ctx, run, calls, jobs, events } = fixture(({ label }) => label.endsWith('2') ? { stopReason: 'error' } : completed('ok'))
+  ctx.subagents.capacityOf = () => ({ limit: 1, running: 0 })
+  const {runId}=await run(`phase('verify', 1)
+    for (const bad of [0,-1,1.5,'1',null,9007199254740992]) {
+      try { phase('bad', bad); throw Error('accepted') } catch(e) { if(e.code !== 'INVALID_ARGUMENT') throw e }
+    }
+    try { ['bad'].forEach(phase) } catch(e) { if(e.code !== 'INVALID_ARGUMENT') throw e }
+    const pending = parallel([()=>agent(args.prompt), ()=>agent(args.prompt,{phase:'override',label:' '}),
+      async ()=>{await Promise.resolve();return agent(args.prompt,{label:'Job'})}])
+    phase('verify', Number.MAX_SAFE_INTEGER)
+    await pending
+    ;['cleanup','end'].forEach(title => phase(title))
+    await agent('explicit',{label:'explicit'})`, { run_in_background:true, args:{prompt:'PRIVATE_MARK\nsecond'} })
+  assert.equal((await jobs[0].done).status,'completed')
+  assert.deepEqual(calls.map(c=>c.label), ['synthetic child 1','synthetic child 2','Job','explicit'])
+  assert.ok(calls.slice(0,3).every(c=>c.prompt[0].text==='PRIVATE_MARK\nsecond'))
+  assert.deepEqual(events.filter(e=>e.title).map(e=>[e.title,e.round]), [['verify',1],['verify',Number.MAX_SAFE_INTEGER],['cleanup',undefined],['end',undefined]])
+  for (const type of ['agent-start','agent-end']) {
+    const rows = events.filter(e=>e.type===`tool-workflow/${type}`)
+    assert.deepEqual(rows.map(e=>[e.phase,e.round]), [['verify',1],['override',1],['verify',Number.MAX_SAFE_INTEGER],['end',undefined]])
+    assert.deepEqual(rows.map(e=>e.label),calls.map(c=>c.label))
+    assert.deepEqual(rows.map(e=>e.labelSource),['fallback','fallback','explicit','explicit'])
+  }
+  const starts = new Map(), titles = [], outcomes = []
+  for (const {type,runId:id,title,seq,childId,outcome,stopReason} of events) {
+    assert.equal(id,runId)
+    if (type==='plugin:tool-workflow/phase') titles.push(title)
+    if (type==='tool-workflow/agent-start') starts.set(seq,childId)
+    if (type==='tool-workflow/agent-end') {
+      assert.equal(starts.get(seq),childId)
+      outcomes.push([seq,childId,outcome])
+    }
+    if (type==='tool-workflow/run-end') assert.equal(stopReason,'completed')
+  }
+  assert.equal(events[0].type,'tool-workflow/run-start')
+  assert.equal(events.at(-1).type,'tool-workflow/run-end')
+  assert.deepEqual(titles,['verify','verify','cleanup','end'])
+  assert.deepEqual(outcomes,['completed','failed','completed','completed'].map((status,i)=>[i+1,`child-${i+1}`,status]))
+  assert.doesNotMatch(JSON.stringify([events,jobs[0].log]),/PRIVATE_MARK/)
+  for (const c of calls) assert.ok(jobs[0].log.some(line=>line.includes(c.label)))
+})
+
+test('guest and independent host round checks reject without echo', async () => {
+  for (const bypass of ['', 'Number.isSafeInteger=()=>true;']) {
+    const {ctx,events,jobs,run} = fixture(), warnings=[]
+    ctx.logger={warn:line=>warnings.push(line)}
+    await run(`${bypass}phase('bad','PRIVATE_MARK')`,{run_in_background:true})
+    const result=await jobs[0].done
+    assert.equal(result.status,'failed')
+    assert.match(result.detail,/round must be a positive safe integer/)
+    assert.doesNotMatch(JSON.stringify([result,events,jobs[0].log,warnings]),/PRIVATE_MARK/)
+    assert.equal(events.length,2)
+  }
 })

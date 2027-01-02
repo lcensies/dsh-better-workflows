@@ -415,7 +415,7 @@ export function durable(ctx, host, connected) {
   const running = new Map()
   const tx = fn => transaction(host, fn)
   const clock = () => count(host.now?.() ?? Date.now())
-  async function execute(raw, principal, signal) {
+  async function execute(raw, principal, signal, saved) {
     const q = JSON.parse(key(raw)), { op, scope } = q
     check(same(Object.keys(scope).sort(), ['session','workspace']))
     id(scope.session); id(scope.workspace)
@@ -446,7 +446,7 @@ export function durable(ctx, host, connected) {
       return r
     }
     const owner = uuid()
-    const initial = tx(s => {
+    const initial = transaction(saved?.verifyOnly ? { ...host, initialize: false } : host, s => {
       const plan = q.ref && scoped(s.plans, scope, q.ref)?.plan
       if (op === 'approve') {
         checkPlan(q.plan)
@@ -465,13 +465,18 @@ export function durable(ctx, host, connected) {
         const existing = scoped(s.runs, scope, name)
         if (existing) {
           check(same(existing.quick, binding), 'invocation conflict')
+          // Multiple saved host calls can share a keyed run, but not each other's resolved input.
+          if (saved && q.passive) {
+            check(existing.saved?.includes(saved.proof))
+            if (saved.verifyOnly) return { verified: true }
+          } else if (saved) (existing.saved ??= []).push(saved.proof)
           return result(existing)
         }
         check(!q.passive)
         const generated = quickPlan(binding, host.quick, uuid())
         checkPlan(generated)
         checkClaims(s, host, generated)
-        r = create(s, scope, name, generated, binding.args, { quick: binding })
+        r = create(s, scope, name, generated, binding.args, { quick: binding, ...(saved && { saved: [saved.proof] }) })
         check(approved(host, r, 'plan'))
       } else if (op === 'start' || op === 'replay') {
         if (op === 'replay') check(!Object.hasOwn(q, 'ref') && (!Object.hasOwn(q, 'input') || same(q.input, {})))
