@@ -113,7 +113,8 @@ const SUPPORTED_AGENT_OPTIONS = new Set([
   'phase',
   'schema',
   'provider',
-  'model'
+  'model',
+  'fork'
 ]);
 const DEFERRED_AGENT_OPTIONS = new Set([
   'effort',
@@ -168,6 +169,24 @@ class WorkflowExecution {
       throw new WorkflowError('agent() requires a non-empty prompt string', 'INVALID_ARGUMENT');
     }
     const opts = this.readAgentOptions(rawOpts);
+    return this.dispatch('agent', rawPrompt, opts);
+  }
+  // A completed read-only child whose history later agents can inherit. Returns an opaque handle or null.
+  async discover(rawPrompt, rawOpts) {
+    if (typeof rawPrompt !== 'string' || rawPrompt.length === 0) {
+      throw new WorkflowError('discover() requires a non-empty prompt string', 'INVALID_ARGUMENT');
+    }
+    const opts = this.readAgentOptions(rawOpts, 'discover()');
+    for (const key of Object.keys(opts)) {
+      if (key !== 'label' && key !== 'phase') throw new WorkflowError(`discover() option "${key}" is not supported (supported: label, phase)`, 'UNSUPPORTED_OPTION');
+    }
+    return this.dispatch('discover', rawPrompt, opts);
+  }
+  async dispatch(type, rawPrompt, opts) {
+    if (opts.fork !== undefined) {
+      if (typeof opts.fork !== 'string' || opts.fork.length === 0) throw new WorkflowError('agent() option "fork" must be a handle returned by discover()', 'INVALID_ARGUMENT');
+      if (opts.provider !== undefined || opts.model !== undefined) throw new WorkflowError('agent() option "fork" cannot change the model route', 'INVALID_ARGUMENT');
+    }
     if (this.started >= this.limits.maxTotalAgents) {
       throw new WorkflowError(`this run reached its total agent cap (${this.limits.maxTotalAgents}) — a runaway-loop backstop; raise the applicable maxTotalAgents limit if the scale is intentional`, 'AGENT_CAP');
     }
@@ -178,14 +197,15 @@ class WorkflowExecution {
     await this.acquireSlot();
     try {
       const response = await request({
-        type: 'agent',
+        type,
         prompt: rawPrompt,
         label,
         phase,
         seq,
         provider: opts.provider,
         model: opts.model,
-        schema: opts.schema
+        schema: opts.schema,
+        fork: opts.fork
       });
       if (response.error) throw new WorkflowError(response.error, response.code);
       return response.value;
@@ -193,36 +213,37 @@ class WorkflowExecution {
       this.releaseSlot();
     }
   }
-  readAgentOptions(rawOpts) {
+  readAgentOptions(rawOpts, fn = 'agent()') {
     if (rawOpts === undefined) return {};
     let opts;
     try {
       opts = materializeFromRealm(rawOpts, 'agent() options');
     } catch (error) {
       if (!(error instanceof MaterializeError)) throw error;
-      throw new WorkflowError(`agent() options must be plain JSON data — ${error.message}`, 'INVALID_ARGUMENT', {
+      throw new WorkflowError(`${fn} options must be plain JSON data — ${error.message}`, 'INVALID_ARGUMENT', {
         cause: error
       });
     }
     if (typeof opts !== 'object' || opts === null || Array.isArray(opts)) {
-      throw new WorkflowError('agent() options must be an object', 'INVALID_ARGUMENT');
+      throw new WorkflowError(`${fn} options must be an object`, 'INVALID_ARGUMENT');
     }
     const record = opts;
     for (const key of Object.keys(record)){
       if (SUPPORTED_AGENT_OPTIONS.has(key)) continue;
       if (DEFERRED_AGENT_OPTIONS.has(key)) {
-        throw new WorkflowError(`agent() option "${key}" is deferred and not supported by this engine (supported: label, phase, schema, provider, model)`, 'UNSUPPORTED_OPTION');
+        throw new WorkflowError(`${fn} option "${key}" is deferred and not supported by this engine (supported: label, phase, schema, provider, model, fork)`, 'UNSUPPORTED_OPTION');
       }
-      throw new WorkflowError(`agent() option "${key}" is not recognized (supported: label, phase, schema, provider, model)`, 'UNSUPPORTED_OPTION');
+      throw new WorkflowError(`${fn} option "${key}" is not recognized (supported: label, phase, schema, provider, model, fork)`, 'UNSUPPORTED_OPTION');
     }
     for (const key of [
       'label',
       'phase',
       'provider',
-      'model'
+      'model',
+      'fork'
     ]){
       if (record[key] !== undefined && typeof record[key] !== 'string') {
-        throw new WorkflowError(`agent() option "${key}" must be a string`, 'INVALID_ARGUMENT');
+        throw new WorkflowError(`${fn} option "${key}" must be a string`, 'INVALID_ARGUMENT');
       }
     }
     return record;
@@ -314,6 +335,8 @@ function request(message) {
 Object.assign(globalThis, {
   args: input.args,
   agent: (prompt, opts) => execution.contain(execution.agent(prompt, opts)),
+  // Present only when the host can fork a finished child; scripts feature-test it.
+  ...(input.limits.discover ? { discover: (prompt, opts) => execution.contain(execution.discover(prompt, opts)) } : {}),
   parallel: thunks => execution.contain(execution.parallel(thunks)),
   pipeline: (items, ...stages) => execution.contain(execution.pipeline(items, stages)),
   phase: title => execution.phase(title),

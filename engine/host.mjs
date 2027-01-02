@@ -1,5 +1,6 @@
 // Adapted from @deepseek-ai/dsh-workflow-ptc 0.3.0-rc.5 host.ts (DeepSeek, MIT; see LICENSE).
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createRequire } from 'node:module'
@@ -45,10 +46,26 @@ function outcome(result, schema) {
   } catch { return null }
 }
 
+// discover() needs a runtime that forks a managed sibling from a finished child's stored session.
+export function canDiscover(ctx, subagentProvider) {
+  const fork = ctx.subagents?.getProvider?.('fork')
+  return subagentProvider === 'spawn' && ctx.subagents?.supportsWorkflowSeed === true && typeof ctx.get?.('sessionData')?.open === 'function' &&
+    fork?.continuable === true && fork.inheritsParentContext === true
+}
+
+function routeOf(agent) {
+  const s = agent.model?.current?.()
+  if (!s?.provider || !s?.model) return undefined
+  return { provider: s.provider, model: s.model, ...(s.reasoningEffort === undefined ? {} : { reasoningEffort: s.reasoningEffort }) }
+}
+
 export async function execute(ctx, request, controller, report) {
-  const { parent, script, args, limits, subagentProvider } = request
+  const { parent, script, args, subagentProvider } = request
+  const limits = { ...request.limits, discover: canDiscover(ctx, subagentProvider) }
   const { signal } = controller
   const active = new Set()
+  // Opaque per-run handles; scripts never see session ids.
+  const seeds = new Map()
   let started = 0
   let proc, timer, watchdog, terminal
   const stopped = Promise.withResolvers()
@@ -81,10 +98,19 @@ export async function execute(ctx, request, controller, report) {
     if (!terminal && !active.size) watchdog = setTimeout(() => fail(new Error('workflow script timed out')), 10_000)
   }
   async function child(message, cwd) {
-    const { seq, prompt, schema, label, phase, provider, model } = message
+    const { type, seq, prompt, schema, label, phase, provider, model, fork } = message
     check(seq === started + 1 && seq <= limits.maxTotalAgents && active.size < limits.maxConcurrentAgents)
     check(typeof prompt === 'string' && prompt.length > 0 && typeof label === 'string')
-    for (const field of [phase, provider, model]) check(field === undefined || typeof field === 'string')
+    for (const field of [phase, provider, model, fork]) check(field === undefined || typeof field === 'string')
+    const discovering = type === 'discover'
+    check(!discovering || (limits.discover && schema === undefined && provider === undefined && model === undefined && fork === undefined))
+    let seed
+    const task = schema ? `${prompt}\n\nReturn ONLY a JSON object matching this schema, without Markdown or commentary:\n${JSON.stringify(schema)}` : prompt
+    if (fork !== undefined) {
+      check(provider === undefined && model === undefined)
+      seed = seeds.get(fork)
+      if (!seed) throw new WorkflowError('agent() fork handle is unknown to this run', 'INVALID_ARGUMENT')
+    }
     if (schema !== undefined) {
       try { assertObjectJsonSchema(schema) } catch (error) {
         throw new WorkflowError(`agent() schema is outside the supported subset: ${error.message}`, 'UNSUPPORTED_SCHEMA')
@@ -94,29 +120,64 @@ export async function execute(ctx, request, controller, report) {
     const agentOptions = {}
     if (provider !== undefined) agentOptions.provider = provider
     if (model !== undefined) agentOptions.model = model
-    const task = schema ? `${prompt}\n\nReturn ONLY a JSON object matching this schema, without Markdown or commentary:\n${JSON.stringify(schema)}` : prompt
+    // Forks continue the discovery transcript, so they stay on the route that wrote it even if the caller switched since.
+    if (seed?.route) Object.assign(agentOptions, seed.route)
+    const route = discovering ? routeOf(parent) : undefined
+    const start = () => ctx.subagents.startActivation({
+      parent, signal, cwd, provider: seed ? 'fork' : subagentProvider, delivery: 'caller',
+      label: label.trim() || `${request.meta.name} child ${seq}`,
+      prompt: [{ type: 'text', text: task }],
+      ...(Object.keys(agentOptions).length ? { agentOptions } : {}),
+      ...(seed ? { workflowSeed: seed.data } : {}),
+    })
     let run
     try {
-      run = await ctx.subagents.startActivation({
-        parent, signal, cwd, provider: subagentProvider, delivery: 'caller',
-        label: label.trim() || `${request.meta.name} child ${seq}`,
-        prompt: [{ type: 'text', text: task }],
-        ...(Object.keys(agentOptions).length ? { agentOptions } : {}),
-      })
-    } catch (error) { throw new WorkflowError(`agent() could not start a child: ${error}`, 'AGENT_START') }
-    const info = { seq, label, childId: run.childId, ...(phase === undefined ? {} : { phase }) }
+      run = await start()
+    } catch (error) {
+      if (signal.aborted) throw new WorkflowError(`agent() could not start a child: ${error}`, 'AGENT_START')
+      if (discovering) { ctx.logger?.warn(`workflow: discovery could not start: ${error?.code ?? 'error'}`); write({ seq, value: null }); return }
+      if (!seed) throw new WorkflowError(`agent() could not start a child: ${error}`, 'AGENT_START')
+      // The fork was refused; the same reader runs independently on the caller's route instead of ending the run.
+      ctx.logger?.warn(`workflow: fork could not start, reading independently: ${error?.code ?? 'error'}`)
+      seed = undefined
+      for (const key of Object.keys(agentOptions)) delete agentOptions[key]
+      try { run = await start() } catch (retry) { throw new WorkflowError(`agent() could not start a child: ${retry}`, 'AGENT_START') }
+    }
+    const info = { seq, label, childId: run.childId, ...(phase === undefined ? {} : { phase }), ...(discovering ? { discovery: true } : {}), ...(seed ? { forked: true } : {}) }
     report('agent-start', info)
     let value = null
     try {
       if (signal.aborted) return
       const result = await Promise.race([run.result, stopped.promise])
       if (!terminal) value = outcome(result, schema)
-    } catch (error) { throw new WorkflowError(`child agent run failed: ${error}`, 'AGENT_RESULT') }
+    } catch (error) {
+      // A discovery that fails after starting still degrades to null; readers then run independently.
+      if (!discovering || signal.aborted) throw new WorkflowError(`child agent run failed: ${error}`, 'AGENT_RESULT')
+      ctx.logger?.warn(`workflow: discovery failed: ${error?.code ?? 'error'}`)
+    }
     finally {
       report('agent-end', { ...info, outcome: terminal ? 'cancelled' : value === null ? 'failed' : 'completed' })
       await run.dispose()
     }
+    // The stored session only becomes readable after teardown; a failed snapshot degrades to null, never to a summary.
+    if (discovering && !terminal) value = value === null ? null : await snapshot(run.childId, route)
     if (!terminal) write({ seq, value })
+  }
+  async function snapshot(childId, route) {
+    try {
+      const data = await ctx.get('sessionData').open(childId, { mode: 'read', signal })
+      // Mirrors the runtime's own seed check in nixos/overlays/dsh-workflows/discovery.patch; failing here keeps a bad seed from becoming a handle.
+      if (data.header?.parentSession !== parent.id || data.header?.origin !== 'subagent' || data.seq === 0 || data.persistedEventCount !== data.seq) return null
+      const handle = randomUUID()
+      // A new discovery supersedes older ones; drop their transcripts.
+      seeds.clear()
+      seeds.set(handle, { data, route })
+      return handle
+    } catch (error) {
+      if (signal.aborted) throw error
+      ctx.logger?.warn(`workflow: discovery snapshot unavailable: ${error?.code ?? 'error'}`)
+      return null
+    }
   }
   let progressBytes = 0, progressCount = 0
   function receive(message, cwd) {
@@ -130,7 +191,7 @@ export async function execute(ctx, request, controller, report) {
         report(message.type, { [field]: text })
         break
       }
-      case 'agent': {
+      case 'agent': case 'discover': {
         const task = child(message, cwd).catch(fail).finally(() => { active.delete(task); arm() })
         active.add(task)
         arm()
